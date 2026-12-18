@@ -14,13 +14,14 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import sys
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from urllib.parse import urljoin
+from urllib.parse import parse_qs, urljoin, urlsplit
 
 import requests
 import yaml
@@ -90,7 +91,8 @@ _IMAGE_TYPE_MAP = {
 _IMAGE_TYPE_RE = re.compile(r"featured-v3-(new-releases|improvements|deprecations)\.svg")
 
 
-def _parse_listing_page(html: str, label_slug: str | None, config: dict) -> list[ChangelogEntry]:
+def _parse_listing_page(html: str | bytes, label_slug: str | None, config: dict, *,
+                        strict: bool = False) -> list[ChangelogEntry]:
     """Parse a changelog listing page and return ChangelogEntry objects.
 
     When *label_slug* is ``None`` (unfiltered fetch), the initial label list
@@ -143,6 +145,10 @@ def _parse_listing_page(html: str, label_slug: str | None, config: dict) -> list
             )
             if label_links:
                 for ll in label_links:
+                    if strict:
+                        slugs = parse_qs(urlsplit(ll["href"]).query).get("label", [])
+                        article_labels.extend(slug for slug in slugs if slug in config["labels"])
+                        continue
                     label_text = ll.get_text(strip=True).upper()
                     if label_text in display_to_slug:
                         article_labels.append(display_to_slug[label_text])
@@ -189,7 +195,8 @@ def _find_next_page(html: str, current_url: str) -> str | None:
 _ARTICLE_BADGE_TEXTS = {"RELEASE", "IMPROVEMENT", "RETIRED", "NEW", "DEPRECATION"}
 
 
-def _fetch_article(session: requests.Session, url: str, badge_map: dict) -> dict:
+def _fetch_article(session: requests.Session, url: str, badge_map: dict, *,
+                   strict: bool = False) -> dict:
     """Fetch an individual article page and extract content + type badge.
 
     *badge_map* is ``config["badge_type_map"]`` — maps badge text like
@@ -205,7 +212,7 @@ def _fetch_article(session: requests.Session, url: str, badge_map: dict) -> dict
         print(f"  ⚠ Failed to fetch {url}: {e}")
         return {"title": "", "image_url": "", "body": "", "type": ""}
 
-    soup = BeautifulSoup(resp.text, "lxml")
+    soup = BeautifulSoup(resp.content if strict else resp.text, "lxml")
 
     # Extract title — look for the main heading
     title = ""
@@ -235,12 +242,15 @@ def _fetch_article(session: requests.Session, url: str, badge_map: dict) -> dict
     # Extract hero image
     image_url = ""
     # Look in the article/post content area
-    content_area = (
+    content_area = (soup.select_one(".markdown-body--changelog") if strict else None) or (
         soup.find("article")
         or soup.find("div", class_=re.compile(r"post|entry|content|changelog", re.I))
         or soup.find("main")
     )
-    if content_area:
+    hero = soup.find("meta", property="og:image") if strict else None
+    if hero:
+        image_url = hero.get("content", "")
+    if not image_url and content_area:
         img = content_area.find("img")
         if img:
             src = img.get("src", "") or img.get("data-src", "")
@@ -252,7 +262,7 @@ def _fetch_article(session: requests.Session, url: str, badge_map: dict) -> dict
     if content_area:
         # Get all paragraphs, lists, headings within the content area
         for elem in content_area.find_all(["p", "li", "h2", "h3", "h4", "pre", "blockquote"]):
-            text = elem.get_text(strip=True)
+            text = elem.get_text().strip() if strict else elem.get_text(strip=True)
             if text:
                 tag_name = elem.name
                 if tag_name in ("h2", "h3", "h4"):
@@ -268,12 +278,15 @@ def _fetch_article(session: requests.Session, url: str, badge_map: dict) -> dict
 
     body = "\n\n".join(body_parts) if body_parts else ""
 
+    if strict and image_url:
+        image_url = urljoin(resp.url, image_url)
     return {"title": title, "image_url": image_url, "body": body, "type": article_type}
 
 
 # ── Raw file writer ──────────────────────────────────────────────────────────
 
-def _save_raw_article(entry: ChangelogEntry, article_data: dict, output_dir: Path) -> Path:
+def _save_raw_article(entry: ChangelogEntry, article_data: dict, output_dir: Path, *,
+                      strict: bool = False) -> Path:
     """Save a raw article markdown file and return its path."""
     raw_dir = output_dir / "raw"
     raw_dir.mkdir(parents=True, exist_ok=True)
@@ -283,14 +296,15 @@ def _save_raw_article(entry: ChangelogEntry, article_data: dict, output_dir: Pat
     title = article_data.get("title") or entry.title
     image_url = article_data.get("image_url", "")
     body = article_data.get("body", "")
+    source_format = '\nsource_format: "briefing-v1"' if strict else ""
 
     content = f"""---
-title: "{title}"
+title: {json.dumps(title, ensure_ascii=False)}
 date: "{entry.date}"
 type: "{entry.type}"
-labels: {yaml.dump(sorted(entry.labels), default_flow_style=True).strip()}
-image_url: "{image_url}"
-article_url: "{entry.url}"
+labels: {json.dumps(sorted(entry.labels))}
+image_url: {json.dumps(image_url, ensure_ascii=False)}
+article_url: {json.dumps(entry.url)}{source_format}
 ---
 
 # {title}
@@ -307,7 +321,7 @@ article_url: "{entry.url}"
 
 def fetch_listings(session: requests.Session, labels: list[str] | None,
                    from_date: str, to_date: str,
-                   config: dict) -> dict[str, ChangelogEntry]:
+                   config: dict, *, strict: bool = False) -> dict[str, ChangelogEntry]:
     """Fetch unfiltered listing pages and optionally filter by labels locally.
 
     Always fetches the unfiltered changelog pages (no ``?label=`` query
@@ -329,17 +343,26 @@ def fetch_listings(session: requests.Session, labels: list[str] | None,
     for year in years:
         url = f"{base_url}/{year}/"
         page_num = 1
+        visited = set()
         while url:
+            if strict and url in visited:
+                raise ValueError(f"Changelog pagination loop: {url}")
+            visited.add(url)
             print(f"   Page {page_num} ({year}): {url}")
             try:
                 resp = session.get(url, timeout=30)
                 resp.raise_for_status()
             except requests.RequestException as e:
+                if strict:
+                    raise
                 print(f"   ⚠ Failed to fetch listing page: {e}")
                 break
 
-            page_entries = _parse_listing_page(resp.text, None, config)
+            page_entries = _parse_listing_page(resp.content if strict else resp.text, None, config,
+                                               strict=strict)
             if not page_entries:
+                if strict:
+                    raise ValueError(f"No changelog entries could be parsed at {url}")
                 break
 
             # Filter by date range and deduplicate
@@ -366,6 +389,8 @@ def fetch_listings(session: requests.Session, labels: list[str] | None,
 
             # Check for next page
             next_url = _find_next_page(resp.text, url)
+            if strict and next_url == url:
+                raise ValueError(f"Changelog pagination loop: {url}")
             if next_url and next_url != url:
                 url = next_url
                 page_num += 1
@@ -391,7 +416,7 @@ def fetch_listings(session: requests.Session, labels: list[str] | None,
 def fetch_and_save_articles(session: requests.Session,
                             entries: dict[str, ChangelogEntry],
                             output_dir: Path,
-                            config: dict) -> tuple[int, int]:
+                            config: dict, *, strict: bool = False) -> tuple[int, int]:
     """Fetch individual article pages and save raw files.
 
     Returns (fetched_count, skipped_count).
@@ -403,16 +428,19 @@ def fetch_and_save_articles(session: requests.Session,
 
     for i, (slug, entry) in enumerate(sorted(entries.items()), 1):
         raw_file = raw_dir / f"{slug}.md"
-        if raw_file.exists():
+        if raw_file.exists() and (not strict or _usable_raw_article(raw_file)):
             # Check if we need to update labels in existing file
-            _update_labels_if_needed(raw_file, entry.labels)
+            if not strict:
+                _update_labels_if_needed(raw_file, entry.labels)
             skipped += 1
             print(f"  [{i}/{total}] ⏭ Already exists: {slug}")
             continue
 
         print(f"  [{i}/{total}] 📥 Fetching: {entry.title[:60]}...")
         badge_map = config.get("badge_type_map", {})
-        article_data = _fetch_article(session, entry.url, badge_map)
+        article_data = _fetch_article(session, entry.url, badge_map, strict=strict)
+        if strict and not article_data["body"].strip():
+            raise ValueError(f"No article content fetched: {entry.url}")
 
         # Use the type scraped from the article page (authoritative).
         # Fall back to the listing-page type only when the article page
@@ -422,11 +450,22 @@ def fetch_and_save_articles(session: requests.Session,
             print(f"       ↻ type corrected: {entry.type} → {page_type}  (from article page)")
             entry.type = page_type
 
-        _save_raw_article(entry, article_data, output_dir)
+        _save_raw_article(entry, article_data, output_dir, strict=strict)
         fetched += 1
         time.sleep(0.5)  # be polite
 
     return fetched, skipped
+
+
+def _usable_raw_article(path: Path) -> bool:
+    _, _, remainder = path.read_text(encoding="utf-8").partition("---\n")
+    front_matter, _, content = remainder.partition("\n---\n")
+    try:
+        metadata = yaml.safe_load(front_matter)
+    except yaml.YAMLError:
+        return False
+    return (isinstance(metadata, dict) and metadata.get("source_format") == "briefing-v1"
+            and bool(content.partition("## Raw Content")[2].strip()))
 
 
 def _update_labels_if_needed(raw_file: Path, new_labels: list[str]) -> None:
@@ -472,9 +511,21 @@ def main():
                         help="Start date (YYYY-MM-DD)")
     parser.add_argument("--to-date", required=True,
                         help="End date (YYYY-MM-DD)")
+    parser.add_argument("--briefing", action="store_true",
+                        help="Require a complete fetch and write briefing-sources.json")
+    parser.add_argument("--supplemental-labels", default="",
+                        help="Briefing only: additional official label slugs to review")
     parser.add_argument("-d", "--output-dir", default=config.get("defaults", {}).get("output_dir", "output"),
                         help="Output directory (default: output/)")
     args = parser.parse_args()
+    supplemental = [label.strip() for label in args.supplemental_labels.split(",") if label.strip()]
+    if supplemental and not args.briefing:
+        parser.error("--supplemental-labels requires --briefing")
+    if supplemental and args.labels.lower() == "all":
+        parser.error("Supplemental labels require a filtered primary scope")
+    unknown_supplemental = set(supplemental) - set(all_labels)
+    if unknown_supplemental:
+        parser.error(f"Unknown supplemental labels: {', '.join(sorted(unknown_supplemental))}")
 
     # Resolve labels
     if args.labels.lower() == "all":
@@ -483,6 +534,8 @@ def main():
         labels = [l.strip() for l in args.labels.split(",") if l.strip()]
         unknown = [l for l in labels if l not in all_labels]
         if unknown:
+            if args.briefing:
+                parser.error(f"Unknown primary labels: {', '.join(unknown)}")
             print(f"⚠ Unknown labels (ignored): {', '.join(unknown)}")
             labels = [l for l in labels if l in all_labels]
         if not labels:
@@ -499,6 +552,11 @@ def main():
 
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
+    sources_path = output_dir / "briefing-sources.json"
+    if args.briefing:
+        if args.from_date > args.to_date:
+            parser.error("--from-date must not be after --to-date")
+        sources_path.unlink(missing_ok=True)
 
     print(f"🔧 GitHub Changelog Fetcher")
     print(f"   Labels: {', '.join(labels) if labels else 'all (unfiltered)'}")
@@ -511,11 +569,16 @@ def main():
     print(f"\n{'='*60}")
     print("Step 1: Fetching article listings...")
     print(f"{'='*60}")
-    entries = fetch_listings(session, labels, args.from_date, args.to_date, config)
+    requested = list(dict.fromkeys(labels + supplemental)) if labels else None
+    try:
+        entries = fetch_listings(session, requested, args.from_date, args.to_date, config,
+                                 strict=args.briefing)
+    except (ValueError, requests.RequestException) as exc:
+        parser.exit(1, f"Changelog inventory failed: {exc}\n")
     print(f"\n📊 Found {len(entries)} unique articles" +
           (f" across {len(labels)} label(s)" if labels else " (unfiltered)"))
 
-    if not entries:
+    if not entries and not args.briefing:
         print("ℹ️  No articles found in the specified date range.")
         sys.exit(0)
 
@@ -523,7 +586,26 @@ def main():
     print(f"\n{'='*60}")
     print("Step 2: Fetching individual articles...")
     print(f"{'='*60}")
-    fetched, skipped = fetch_and_save_articles(session, entries, output_dir, config)
+    try:
+        fetched, skipped = fetch_and_save_articles(session, entries, output_dir, config,
+                                                  strict=args.briefing)
+    except ValueError as exc:
+        parser.exit(1, f"Changelog fetch failed: {exc}\n")
+    if args.briefing:
+        sources = {
+            "from_date": args.from_date, "to_date": args.to_date,
+            "primary_labels": labels or ["all"],
+            "supplemental_labels": supplemental,
+            "articles": {
+                slug: {
+                    "scope": "primary" if not labels or set(labels).intersection(entry.labels)
+                    else "supplemental",
+                    "labels": sorted(entry.labels),
+                }
+                for slug, entry in sorted(entries.items())
+            },
+        }
+        sources_path.write_text(json.dumps(sources, indent=2) + "\n", encoding="utf-8")
 
     print(f"\n{'='*60}")
     print(f"✅ Done! Fetched: {fetched}, Skipped (existing): {skipped}")

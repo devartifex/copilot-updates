@@ -439,6 +439,17 @@ python scripts/create_pptx.py --label copilot,actions --categories new-release,i
 
 ---
 
+### Meeting briefings
+
+Article-by-article decks remain the default. Ask for a **meeting briefing** to get a clickable agenda, chronological topic timelines, material deadlines or decisions when supported, and the original article slides, images, and notes in a linked appendix.
+
+```text
+Create an English meeting briefing from the GitHub Copilot changelog for the
+last month. Include a curated selection of related Actions and GHAS updates.
+```
+
+The briefing workflow inventories the full primary scope plus only requested supplemental labels. The skill reviews that inventory and writes a [JSON grouping plan](references/briefing-plan.md); Python checks coverage and chronology and renders the deck. Overlapping roundups can stay in the appendix while unique updates appear in their relevant topics. See [the skill workflow](SKILL.md#meeting-briefing-mode) for the fetch, inventory, and render commands.
+
 ## ⚙️ Configuration
 
 All labels, categories, colors, and defaults live in [`scripts/config.yaml`](scripts/config.yaml).
