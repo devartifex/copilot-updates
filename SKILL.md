@@ -20,7 +20,7 @@ Use this skill to run the changelog-to-presentation workflow end to end. Use the
 
 ### Python dependencies
 
-The skill's Python scripts require Python 3.11+ and several packages. Install them:
+The skill's Python scripts require Python 3.11.5 or later and several packages. Install them:
 
 ```bash
 cd <skill-root>/scripts
