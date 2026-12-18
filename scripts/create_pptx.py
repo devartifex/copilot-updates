@@ -18,10 +18,13 @@ from __future__ import annotations
 
 import argparse
 import io
+import json
 import re
 import sys
+import textwrap
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import urljoin, urlsplit
 
 import requests
 import yaml
@@ -31,6 +34,8 @@ from pptx.util import Inches, Pt, Emu
 from pptx.enum.text import PP_ALIGN
 from pptx.dml.color import RGBColor
 from pptx.oxml.ns import qn
+
+from briefing import load_plan, load_sources
 
 
 # ── Config loader ────────────────────────────────────────────────────────────
@@ -441,6 +446,7 @@ def create_article_title_slide(prs: Presentation, article: Article,
         _add_text(slide, Inches(1), Inches(4), Inches(11.333), Inches(1),
                   "(No image available)",
                   size=16, color=COLOR_TEXT_MUTED, align=PP_ALIGN.CENTER)
+    return slide
 
 
 def _add_styled_runs(paragraph, text: str, *,
@@ -501,7 +507,7 @@ def _set_cell_border(tcPr, color_hex: str):
         tcPr.append(ln)
 
 
-def create_article_summary_slide(prs: Presentation, article: Article):
+def create_article_summary_slide(prs: Presentation, article: Article, *, briefing=False):
     """Create slide 2 for an article: structured summary + speaker notes.
 
     Content is split into pre-table, table, and post-table segments so that
@@ -736,18 +742,23 @@ def create_article_summary_slide(prs: Presentation, article: Article):
     # ── Clickable URL link ───────────────────────────────────────────────
     if article.article_url:
         link_box = slide.shapes.add_textbox(
-            CONTENT_LEFT, LINK_Y, CONTENT_WIDTH, Inches(0.4)
+            CONTENT_LEFT, LINK_Y, Inches(8.7) if briefing else CONTENT_WIDTH, Inches(0.4)
         )
         link_box.text_frame.word_wrap = True
         p = link_box.text_frame.paragraphs[0]
         run = p.add_run()
-        run.text = f"\U0001f517 {article.article_url}"
-        run.font.size = Pt(10)
-        run.font.color.rgb = COLOR_TEXT_LIGHT
+        run.text = "GitHub Changelog" if briefing else f"\U0001f517 {article.article_url}"
+        run.font.size = Pt(12 if briefing else 10)
+        run.font.color.rgb = COLOR_ACCENT if briefing else COLOR_TEXT_LIGHT
         run.font.name = FONT_PRIMARY
+        if briefing:
+            run.font.underline = True
+            link_box.width = Inches(2.4)
+            link_box.click_action.hyperlink.address = article.article_url
 
     if article.speaker_notes:
         slide.notes_slide.notes_text_frame.text = article.speaker_notes
+    return slide
 
 
 # ── File discovery ───────────────────────────────────────────────────────────
@@ -848,6 +859,191 @@ def build_presentation(articles_by_type: dict[str, list[Article]],
     print(f"   Total slides: {len(prs.slides)}")
 
 
+# ── Meeting briefing ──────────────────────────────────────────────────────────
+
+def briefing_inventory(output_dir: Path, locale: str) -> tuple[dict, dict[str, Article]]:
+    inventory = load_sources(output_dir)
+    inventory["locale"] = locale
+    articles = {}
+    for slug, source in inventory["articles"].items():
+        raw_path = output_dir / "raw" / f"{slug}.md"
+        raw_meta, _ = parse_front_matter(raw_path.read_text(encoding="utf-8"))
+        raw_type = raw_meta.get("type") if isinstance(raw_meta, dict) else None
+        expected = normalize_type(raw_type) if isinstance(raw_type, str) else ""
+        if expected not in SECTION_META:
+            raise ValueError(f"{slug}: invalid raw article type {raw_type!r}")
+        path = output_dir / locale / SECTION_META[expected]["dir"] / f"{slug}.md"
+        fm, body = parse_front_matter(path.read_text(encoding="utf-8"))
+        if not isinstance(fm, dict) or any(
+            not isinstance(fm.get(key), str) for key in ("article_url", "date", "type", "title")
+        ):
+            raise ValueError(f"{slug}: invalid processed article front matter")
+        url = fm.get("article_url", "")
+        parsed = urlsplit(url)
+        if (parsed.scheme != "https" or parsed.netloc not in {"github.blog", "blog.github.com"}
+                or parsed.path.rstrip("/") != f"/changelog/{slug}"):
+            raise ValueError(f"{slug}: invalid original changelog URL: {url}")
+        article = Article(
+            title=fm.get("title", ""), date=fm.get("date", ""),
+            type=normalize_type(fm.get("type", "")), article_url=url,
+            image_url=urljoin(url, image) if (image := extract_image_url(body, fm)) else "",
+            summary=extract_summary(body),
+            speaker_notes=extract_speaker_notes(body), file=str(path), labels=source["labels"],
+        )
+        if (article.date != slug[:10] or article.type != expected
+                or not article.title or not article.summary or not article.speaker_notes):
+            raise ValueError(f"{slug}: missing or invalid article metadata, summary or speaker notes")
+        articles[slug] = article
+        source.update(title=article.title, date=article.date, summary=article.summary, url=url)
+    return inventory, articles
+
+
+def build_briefing(plan: dict, inventory: dict, articles: dict[str, Article], output_path: str):
+    prs = Presentation()
+    prs.slide_width, prs.slide_height = SLIDE_WIDTH, SLIDE_HEIGHT
+    ui = plan["ui"]
+    links = []
+    selected = set(plan.get("appendix_only", {}))
+    for chapter in plan["chapters"]:
+        for topic in chapter["topics"]:
+            selected.update(slug for entry in topic["entries"] for slug in entry["sources"])
+    supplemental = {slug for slug in selected if inventory["articles"][slug]["scope"] == "supplemental"}
+
+    def text(slide, x, y, w, h, value, *, size=18, bold=False, color=COLOR_TEXT_WHITE):
+        return _add_text(slide, Inches(x), Inches(y), Inches(w), Inches(h),
+                         value, size=size, bold=bold, color=color)
+
+    def link(slide, key, label, x, y, w, h=0.36, size=13):
+        box = text(slide, x, y, w, h, label, size=size, color=COLOR_ACCENT)
+        links.append((box, key))
+
+    targets = {}
+
+    def page(key, title, *, eyebrow="", nav=True):
+        slide = _blank_slide(prs)
+        targets[key] = slide
+        band = text(slide, 0, 0, 13.333, 2.0, "", size=12)
+        band.fill.solid()
+        band.fill.fore_color.rgb = COLOR_CANVAS_SUBTLE
+        text(slide, 0.6, 0.25, 12.1, 0.38, eyebrow, size=14, color=COLOR_ACCENT)
+        text(slide, 0.6, 0.7, 12.1, 1.15, title, size=34, bold=True)
+        if nav:
+            link(slide, ("agenda", 0), ui["agenda"], 0.6, 7.03, 2.25)
+            link(slide, ("appendix", 0), ui["appendix"], 10.1, 7.03, 2.65)
+        return slide
+
+    def directory(key, title, items, *, eyebrow="", columns=1):
+        page_size = 7 * columns
+        page_count = (len(items) + page_size - 1) // page_size
+        width = 12.1 / columns
+        for offset in range(0, len(items), page_size):
+            number = offset // page_size
+            caption = f"{eyebrow}  {number + 1}/{page_count}" if page_count > 1 else eyebrow
+            slide = page((*key, number), title, eyebrow=caption)
+            for i, (target, label) in enumerate(items[offset:offset + page_size]):
+                link(slide, target, label, 0.6 + (i // 7) * width, 2.3 + (i % 7) * 0.64,
+                     width - 0.18, h=0.64, size=17)
+            if number:
+                link(slide, (*key, number - 1), ui["previous"], 3.05, 7.03, 2.3)
+            if number + 1 < page_count:
+                link(slide, (*key, number + 1), ui["next"], 6.05, 7.03, 2.3)
+
+    def timeline(key, title, entries, *, eyebrow="", takeaway="", parent=None):
+        for offset in range(0, len(entries), 3):
+            number = offset // 3
+            slide = page((*key, number), title,
+                         eyebrow=f"{eyebrow}  {number + 1}/{(len(entries) + 2) // 3}")
+            if number or parent:
+                link(slide, (*key, number - 1) if number else parent,
+                     ui["previous"], 3.05, 7.03, 2.3)
+            if offset + 3 < len(entries):
+                link(slide, (*key, number + 1), ui["next"], 6.05, 7.03, 2.3)
+            for i, entry in enumerate(entries[offset:offset + 3]):
+                y = 2.27 + i * 1.34
+                text(slide, 0.62, y, 12.05, 0.65, entry["text"], size=19)
+                milestones = "  |  ".join(
+                    f"{plan['statuses'][m['status']]}: {m['date']}" for m in entry.get("milestones", [])
+                )
+                if milestones:
+                    text(slide, 0.62, y + 0.62, 12, 0.32,
+                         f"{ui['effective']}: {milestones}", size=13, color=COLOR_TEXT_LIGHT)
+                text(slide, 0.62, y + 0.94, 1.95, 0.4, ui["published"], size=12, color=COLOR_TEXT_MUTED)
+                cross_refs = entry.get("references", [])
+                refs = entry["sources"] + cross_refs
+                for j, slug in enumerate(refs):
+                    label = articles[slug].date
+                    if slug in cross_refs:
+                        label = f"{ui['reference']}: {label}"
+                    if slug in supplemental:
+                        label += f" · {ui['supplemental']}"
+                    box = text(slide, 2.58 + j * 2.54, y + 0.94, 2.51, 0.42, label,
+                               size=12, color=COLOR_ACCENT)
+                    box.text_frame.paragraphs[0].runs[0].font.underline = True
+                    box.click_action.hyperlink.address = articles[slug].article_url
+            if takeaway and not offset:
+                text(slide, 0.62, 6.36, 12.05, 0.63, f"{ui['takeaway']}: {takeaway}",
+                     size=15, bold=True, color=COLOR_TEXT_LIGHT)
+
+    dates = f"{inventory['from_date']} – {inventory['to_date']}"
+    cover = page(("cover",), plan["title"], eyebrow=dates)
+    text(cover, 0.6, 2.4, 12, 1,
+         f"{ui['primary']} ({len(selected) - len(supplemental)}): "
+         + ", ".join(inventory["primary_labels"]), size=23)
+    if inventory["supplemental_labels"]:
+        text(cover, 0.6, 3.55, 12, 1.35,
+             f"{ui['curated']} ({len(supplemental)}): "
+             + ", ".join(inventory["supplemental_labels"]), size=21, color=COLOR_TEXT_LIGHT)
+
+    agenda = []
+    if plan.get("decisions"):
+        agenda.append((("decisions", 0), ui["decisions"]))
+    agenda.extend((("chapter", i, 0), chapter["title"]) for i, chapter in enumerate(plan["chapters"]))
+    directory(("agenda",), ui["agenda"], agenda, eyebrow=dates)
+    if plan.get("decisions"):
+        timeline(("decisions",), ui["decisions"], plan["decisions"])
+    for i, chapter in enumerate(plan["chapters"]):
+        directory(("chapter", i), chapter["title"], [
+            (("topic", i, j, 0), topic["title"]) for j, topic in enumerate(chapter["topics"])
+        ])
+        for j, topic in enumerate(chapter["topics"]):
+            timeline(("topic", i, j), topic["title"], topic["entries"], eyebrow=chapter["title"],
+                     takeaway=topic.get("takeaway"), parent=("chapter", i, j // 7))
+
+    main_slides = len(prs.slides)
+    ordered = sorted(selected, key=lambda slug: (articles[slug].date, slug))
+    directory(("appendix",), ui["appendix"], [
+        (("article", slug), textwrap.shorten(
+            f"{articles[slug].date} · "
+            + (f"{ui['supplemental']} · " if slug in supplemental else "")
+            + articles[slug].title, width=92, placeholder="…"))
+        for slug in ordered
+    ], columns=2)
+    for i, slug in enumerate(ordered):
+        article = articles[slug]
+        hero = create_article_title_slide(prs, article, download_image(article.image_url))
+        detail = create_article_summary_slide(prs, article, briefing=True)
+        targets[("article", slug)] = hero
+        targets[("detail", slug)] = detail
+        index = ("appendix", i // 14)
+        page_y = 0.26
+        link(hero, index, ui["appendix"], 0.65, page_y, 2.7)
+        link(hero, ("detail", slug), ui["next"], 3.35, page_y, 2.6)
+        if slug in supplemental:
+            text(hero, 6, page_y, 4, 0.36, ui["supplemental"], size=13, color=COLOR_TEXT_LIGHT)
+        link(detail, index, ui["appendix"], 10.0, 7.03, 2.75)
+        link(detail, ("article", slug), ui["previous"], 6.05, 7.03, 2.3)
+
+    for box, target in links:
+        if target not in targets:
+            raise ValueError(f"Unresolved slide navigation target: {target}")
+        box.click_action.target_slide = targets[target]
+
+    prs.save(output_path)
+    print(f"Presentation saved to: {output_path}")
+    print(f"Main slides: {main_slides}; total slides: {len(prs.slides)}")
+    print(f"Primary articles: {len(selected) - len(supplemental)}; selected supplemental articles: {len(supplemental)}")
+
+
 # ── Date-range detection ─────────────────────────────────────────────────────
 
 def detect_date_range(output_dir: Path) -> tuple[str, str]:
@@ -895,6 +1091,11 @@ def main():
                         help="Start date for title slide (auto-detected)")
     parser.add_argument("--to-date", default="",
                         help="End date for title slide (auto-detected)")
+    briefing_args = parser.add_mutually_exclusive_group()
+    briefing_args.add_argument("--briefing-inventory", type=Path, metavar="JSON",
+                               help="Export all fetched candidates and their processed summaries")
+    briefing_args.add_argument("--briefing-plan", type=Path, metavar="JSON",
+                               help="Validate and render the editorial briefing plan")
     parser.add_argument("-L", "--label", default="",
                         help=(
                             "Comma-separated label slugs to filter by (inclusive). "
@@ -908,6 +1109,25 @@ def main():
                             f"Available: {', '.join(all_categories)}"
                         ))
     args = parser.parse_args()
+
+    if args.briefing_inventory or args.briefing_plan:
+        if args.from_date or args.to_date or args.label or args.categories:
+            parser.error("Briefing uses dates and labels from the fetch, not presentation filters")
+        try:
+            inventory, articles = briefing_inventory(Path(args.output_dir), args.locale)
+            if args.briefing_inventory:
+                args.briefing_inventory.write_text(
+                    json.dumps(inventory, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                print(f"Briefing inventory: {args.briefing_inventory} ({len(articles)} articles)")
+            else:
+                plan = load_plan(args.briefing_plan, inventory)
+                output_path = args.output or (
+                    f"github-briefing-{args.locale}-{inventory['from_date']}-to-{inventory['to_date']}.pptx"
+                )
+                build_briefing(plan, inventory, articles, output_path)
+        except (OSError, ValueError, yaml.YAMLError) as exc:
+            parser.exit(1, f"Briefing failed: {exc}\n")
+        return
 
     output_dir = Path(args.output_dir) / args.locale
     if not output_dir.is_dir():

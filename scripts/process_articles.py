@@ -74,17 +74,19 @@ def _parse_front_matter(text: str) -> tuple[dict, str]:
 
 def cmd_prepare(output_dir: Path, locale: str,
                 from_date: str | None, to_date: str | None,
-                labels_filter: list[str] | None) -> list[dict]:
+                labels_filter: list[str] | None, *,
+                briefing_sources: dict | None = None) -> list[dict]:
     """Scan output/raw/, diff against output/{locale}/, write batch.json."""
     raw_dir = output_dir / "raw"
     locale_dir = output_dir / locale
 
-    if not raw_dir.exists():
+    if not raw_dir.exists() and briefing_sources is None:
         print("❌ No raw/ directory found. Run fetch_articles.py first.")
         sys.exit(1)
 
-    raw_files = sorted(raw_dir.glob("*.md"))
-    if not raw_files:
+    raw_files = (sorted(raw_dir.glob("*.md")) if briefing_sources is None else
+                 [raw_dir / f"{slug}.md" for slug in sorted(briefing_sources)])
+    if not raw_files and briefing_sources is None:
         print("ℹ️  No raw files found.")
         return []
 
@@ -94,6 +96,8 @@ def cmd_prepare(output_dir: Path, locale: str,
         text = raw_path.read_text(encoding="utf-8")
         fm, body = _parse_front_matter(text)
         if not fm:
+            if briefing_sources is not None:
+                raise ValueError(f"{raw_path.name}: missing raw front matter")
             print(f"  ⚠ Skipping {raw_path.name}: no front matter")
             continue
 
@@ -103,6 +107,8 @@ def cmd_prepare(output_dir: Path, locale: str,
         if isinstance(article_labels, str):
             article_labels = [article_labels]
         slug = raw_path.stem  # e.g. 2026-02-24-some-slug
+        if briefing_sources is not None:
+            article_labels = briefing_sources[slug]["labels"]
 
         # Date filter
         if from_date and date < from_date:
@@ -347,6 +353,8 @@ def main():
     )
     parser.add_argument("--prepare", action="store_true",
                         help="Scan raw files and produce batch.json")
+    parser.add_argument("--briefing", action="store_true",
+                        help="Prepare exactly the sources from the briefing fetch")
     parser.add_argument("--validate", action="store_true",
                         help="Validate processed article files")
     parser.add_argument("--index", action="store_true",
@@ -366,6 +374,8 @@ def main():
 
     if not any([args.prepare, args.validate, args.index]):
         parser.error("Specify at least one of: --prepare, --validate, --index")
+    if args.briefing and (not args.prepare or args.labels or args.from_date or args.to_date):
+        parser.error("--briefing requires --prepare and uses the fetched dates and labels")
 
     output_dir = Path(args.output_dir)
     labels_filter = (
@@ -377,7 +387,16 @@ def main():
         print(f"{'='*60}")
         print("PREPARE: Scanning raw files and building batch manifest")
         print(f"{'='*60}")
-        cmd_prepare(output_dir, args.locale, args.from_date, args.to_date, labels_filter)
+        try:
+            sources = None
+            if args.briefing:
+                from briefing import load_sources
+
+                sources = load_sources(output_dir)["articles"]
+            cmd_prepare(output_dir, args.locale, args.from_date, args.to_date, labels_filter,
+                        briefing_sources=sources)
+        except (OSError, ValueError, yaml.YAMLError) as exc:
+            parser.exit(1, f"Could not prepare articles: {exc}\n")
 
     if args.validate:
         print(f"\n{'='*60}")

@@ -12,6 +12,8 @@ This repository is a self-contained Copilot skill that fetches GitHub changelog 
 
 AI summarization happens between steps 2-prepare and 2-validate, using templates from `references/`.
 
+Briefing mode additionally snapshots the fetched primary and supplemental scopes, exports the full processed inventory, and validates the skill-authored grouping plan before rendering. Keep editorial topic discovery in the skill, not the Python renderer. Article-by-article output remains the default.
+
 ## Skill structure
 
 ```
@@ -21,15 +23,18 @@ copilot-updates/                    # Root IS the skill folder
 │   ├── fetch_articles.py
 │   ├── process_articles.py
 │   ├── create_pptx.py
+│   ├── briefing.py
 │   ├── config.yaml
 │   ├── pyproject.toml
 │   └── imgs/                       # Fallback slide images
 ├── references/                     # Summary format guides
+│   ├── briefing-plan.md
 │   ├── summarize-new-releases.md
 │   ├── summarize-improvements.md
 │   ├── summarize-deprecations.md
 │   └── translate-content.md
 ├── docs/imgs/                      # README screenshots
+├── tests/                          # Pipeline regression tests
 ├── README.md
 └── .github/
     └── copilot-instructions.md     # This file

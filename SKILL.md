@@ -6,7 +6,7 @@ license: MIT
 
 # Copilot Updates
 
-Use this skill to run the changelog-to-presentation workflow end to end. This skill should orchestrate the existing Python scripts for deterministic work and use AI only for structured summaries and speaker notes.
+Use this skill to run the changelog-to-presentation workflow end to end. Use the Python scripts for deterministic work and AI for summaries, speaker notes, and briefing editorial judgment.
 
 ## When to Use This Skill
 
@@ -81,6 +81,8 @@ Confirm or infer these values before running the pipeline:
 - `startDate` and `endDate` in `YYYY-MM-DD`
 - `labels` as comma-separated slugs or `all`
 - `language` as a natural language name such as `english`, `italian`, or `spanish`
+- `mode`: article-by-article by default; use briefing mode when the user requests a meeting-ready, topic-grouped deck
+- Briefing only: the primary labels and any explicitly requested related subjects. Do not silently add supplemental labels.
 
 When the user gives a relative range such as "last 3 days" or "past week", compute an inclusive calendar-day range where today counts as day 1, then confirm the computed dates before executing.
 
@@ -208,6 +210,31 @@ python scripts/create_pptx.py --locale <locale> --label <labels> --from-date <st
 ```
 
 Report the output filename and slide count.
+
+## Meeting briefing mode
+
+Use the same summarization and validation workflow, but replace the fetch, prepare, and presentation commands with the ones below. Use a separate output directory for each active briefing if running more than one.
+
+```bash
+python scripts/fetch_articles.py --briefing --labels <primaryLabels> --from-date <startDate> --to-date <endDate>
+python scripts/process_articles.py --prepare --briefing --locale <locale>
+```
+
+For explicitly requested related updates, add `--supplemental-labels <labels>` to **fetch**, not to the primary filter. For example, use `actions` for GitHub Actions and review `application-security,supply-chain-security` for GitHub Advanced Security (GHAS), retaining only relevant posts. The scraper filters the official changelog listings by the union of those labels, including candidates without a primary label. A post with a primary label is always primary, even when it also carries a supplemental label. For an unfiltered briefing use `--labels all` and no supplemental labels. Do not proceed on a failed or empty fetch.
+
+Finish steps 3–6, then export the complete inventory, including summaries already on disk:
+
+```bash
+python scripts/create_pptx.py --locale <locale> --briefing-inventory output/briefing-inventory.json
+```
+
+Read [the briefing plan guide](references/briefing-plan.md). Review **every** inventory title, label set, and summary before settling on chapters and topics. For long batches work through manageable date slices, recording candidate topics and source slugs across slices, then reconcile them against the full inventory. Group by audience-relevant subject rather than raw labels, article types, or a prescribed taxonomy. Use the primary scope as the backbone and select related candidates explicitly. Read raw articles to verify dates, release states, and claims before writing the plan. Author `output/briefing-plan.json` in the requested language, then run:
+
+```bash
+python scripts/create_pptx.py --locale <locale> --briefing-plan output/briefing-plan.json
+```
+
+Resolve any validation errors and rerun. Report primary coverage, the curated supplemental count, and main and total slide counts separately. Only the linked main slides are intended for the live meeting; the original article slides and speaker notes follow in the linked appendix.
 
 ## Troubleshooting
 
