@@ -2,14 +2,19 @@
 name = "copilot-updates"
 version = "0.2.0"
 description = "Fetch GitHub changelog articles for any label and generate PowerPoint presentations"
-requires-python = ">=3.11"
+requires-python = ">=3.11.5"
 dependencies = [
-    "requests>=2.31",
+    "requests>=2.33.0",
     "beautifulsoup4>=4.12",
-    "lxml>=5.0",
+    "lxml>=6.1.0",
     "python-pptx>=1.0",
-    "Pillow>=10.0",
+    "Pillow>=13.0.0",
     "PyYAML>=6.0",
+    # Security floors also apply to installs that do not use uv.lock.
+    "certifi>=2026.10.18",
+    "idna>=3.15",
+    "soupsieve>=4.0",
+    "urllib3>=2.8.0",
 ]
 
 [project.scripts]

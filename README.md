@@ -9,7 +9,7 @@
 <br/>
 
 [![Built with GitHub Copilot](https://img.shields.io/badge/Built_with-GitHub_Copilot-8957e5?style=for-the-badge&logo=githubcopilot&logoColor=white)](https://github.com/features/copilot)
-[![Python 3.11+](https://img.shields.io/badge/Python-3.11+-3776ab?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org)
+[![Python 3.11.5+](https://img.shields.io/badge/Python-3.11.5+-3776ab?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow?style=for-the-badge)](LICENSE)
 
 <br/>
@@ -173,7 +173,7 @@ Every generated presentation uses a **dark GitHub-themed design** (16:9 widescre
 
 | Requirement | Notes |
 |:---|:---|
-| [Python 3.11+](https://www.python.org) | Core runtime |
+| [Python 3.11.5+](https://www.python.org) | Minimum version required by the patched Soup Sieve dependency |
 | [VS Code](https://code.visualstudio.com/) + [GitHub Copilot](https://github.com/features/copilot) | Optional for chat-based usage |
 
 ### Choose how you want to use the skill
